@@ -14,6 +14,8 @@ os.environ["BOT_TOKEN"] = "test:token"
 os.environ["DATABASE_PATH"] = tempfile.mktemp(suffix=".sqlite3")
 
 import importlib.util
+import pathlib
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
