@@ -285,41 +285,69 @@ async def customization(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     elif command == "streak":
         await update.effective_message.reply_text(f"🔥 Daily reward streak: {current['streak']} day(s)")
     elif command == "dailyreward":
+        # The claim guard lives in the UPDATE's WHERE clause so two racing
+        # invocations cannot both pass, and the streak increments from the
+        # stored last_reward inside the same atomic statement instead of a
+        # value read before the check.
         now = time.time()
-        if now - current['last_reward'] < 86400:
+        with db() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO local_users (chat_id, user_id) VALUES (?, ?)", (chat_id, user_id)
+            )
+            cursor = conn.execute(
+                "UPDATE local_users SET last_reward = ?, streak = CASE WHEN ? - last_reward < 172800 THEN streak + 1 ELSE 1 END "
+                "WHERE chat_id = ? AND user_id = ? AND last_reward <= ?",
+                (now, now, chat_id, user_id, now - 86400),
+            )
+            claimed = cursor.rowcount > 0
+        if not claimed:
             await update.effective_message.reply_text("🕒 Daily reward already claimed.")
             return
-        previous = current['streak'] if now - current['last_reward'] < 172800 else 0
-        update_profile(chat_id, user_id, streak=previous + 1, last_reward=now)
-        await update.effective_message.reply_text(f"🎁 Reward claimed! Streak: {previous + 1} day(s).")
+        streak = profile(chat_id, user_id)["streak"]
+        await update.effective_message.reply_text(f"🎁 Reward claimed! Streak: {streak} day(s).")
     elif command == "inventory":
         items = json.loads(current['inventory'] or "[]")
         await update.effective_message.reply_text("🎒 Inventory: " + (", ".join(items) if items else "empty"))
     elif command == "use":
         item = context.args[0].lower() if context.args else ""
-        items = json.loads(current['inventory'] or "[]")
-        if item in items:
+        # Same single-transaction shape as /gift so a racing /use cannot
+        # consume the same item twice.
+        with db() as conn:
+            conn.execute("INSERT OR IGNORE INTO local_users (chat_id, user_id) VALUES (?, ?)", (chat_id, user_id))
+            items = json.loads(
+                conn.execute("SELECT inventory FROM local_users WHERE chat_id=? AND user_id=?", (chat_id, user_id)).fetchone()["inventory"] or "[]"
+            )
+            if item not in items:
+                await update.effective_message.reply_text("That item is not in your inventory.")
+                return
             items.remove(item)
-            update_profile(chat_id, user_id, inventory=json.dumps(items))
-            await update.effective_message.reply_text(f"🪄 Used {item}.")
-        else:
-            await update.effective_message.reply_text("That item is not in your inventory.")
+            conn.execute("UPDATE local_users SET inventory=? WHERE chat_id=? AND user_id=?", (json.dumps(items), chat_id, user_id))
+        await update.effective_message.reply_text(f"🪄 Used {item}.")
     elif command in ("gift", "trade"):
         target = target_user(update)
         item = context.args[0].lower() if context.args else ""
         if not target or not item:
             await update.effective_message.reply_text(f"🎒 Reply to a user and use /{command} <item>.")
             return
-        items = json.loads(current['inventory'] or "[]")
-        if item not in items:
-            await update.effective_message.reply_text("That item is not in your inventory.")
-            return
-        receiver = profile(chat_id, target.id)
-        receiver_items = json.loads(receiver['inventory'] or "[]")
-        items.remove(item)
-        receiver_items.append(item)
-        update_profile(chat_id, user_id, inventory=json.dumps(items))
-        update_profile(chat_id, target.id, inventory=json.dumps(receiver_items))
+        # Sender and receiver inventories move inside one connection (one
+        # transaction): two racing /gift of the same item cannot both pass the
+        # membership check and duplicate the item to the receiver.
+        with db() as conn:
+            conn.execute("INSERT OR IGNORE INTO local_users (chat_id, user_id) VALUES (?, ?)", (chat_id, user_id))
+            conn.execute("INSERT OR IGNORE INTO local_users (chat_id, user_id) VALUES (?, ?)", (chat_id, target.id))
+            sender_items = json.loads(
+                conn.execute("SELECT inventory FROM local_users WHERE chat_id=? AND user_id=?", (chat_id, user_id)).fetchone()["inventory"] or "[]"
+            )
+            if item not in sender_items:
+                await update.effective_message.reply_text("You do not have that item.")
+                return
+            receiver_items = json.loads(
+                conn.execute("SELECT inventory FROM local_users WHERE chat_id=? AND user_id=?", (chat_id, target.id)).fetchone()["inventory"] or "[]"
+            )
+            sender_items.remove(item)
+            receiver_items.append(item)
+            conn.execute("UPDATE local_users SET inventory=? WHERE chat_id=? AND user_id=?", (json.dumps(sender_items), chat_id, user_id))
+            conn.execute("UPDATE local_users SET inventory=? WHERE chat_id=? AND user_id=?", (json.dumps(receiver_items), chat_id, target.id))
         await update.effective_message.reply_text(f"🎁 Gave {item} to {target.full_name}.")
 
 
