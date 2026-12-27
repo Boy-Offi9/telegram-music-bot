@@ -484,6 +484,9 @@ class ChatState:
     current: Track | None = None
     history: list[str] = field(default_factory=list)
     worker: asyncio.Task | None = None
+    # Set by /skip while a download is running; the worker drops the finished
+    # track instead of sending it, so a skip never costs the whole queue.
+    skip_requested: bool = False
 
 
 @dataclass
@@ -1051,6 +1054,7 @@ async def playback_worker(chat_id: int, application: Application) -> None:
         track = chat_state.queue.pop(0)
         save_queue(chat_id, chat_state.queue)
         chat_state.current = track
+        chat_state.skip_requested = False
         path = None
         try:
             await application.bot.send_message(chat_id, f"✨ Loading your vibe…\n🎵 {track.title}")
@@ -1058,6 +1062,11 @@ async def playback_worker(chat_id: int, application: Application) -> None:
             duration = int(info.get("duration") or track.duration or 0)
             if duration > MAX_DURATION:
                 raise ValueError(f"Track is longer than the {MAX_DURATION // 60}-minute limit")
+            # A /skip pressed while the download ran takes effect here: the track
+            # was fetched, so just drop it instead of playing it.
+            if chat_state.skip_requested:
+                await application.bot.send_message(chat_id, f"⏭️ Skipped {info.get('title', track.title)}.")
+                continue
             with path.open("rb") as audio_file:
                 title = info.get("title", track.title)
                 performer = info.get("artist") or info.get("uploader") or "Unknown artist"
@@ -1125,9 +1134,11 @@ async def skip(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_state = state_for(update.effective_chat.id)
     if chat_state.current is None:
         await update.message.reply_text("Nothing is playing.")
-    else:
-        chat_state.queue.clear()
-        await update.message.reply_text("⏭️ The current download cannot be cancelled safely; the queue was cleared.")
+        return
+    # The yt-dlp download itself cannot be aborted mid-flight, so the skip lands
+    # when the load finishes: the track is dropped and the queue keeps playing.
+    chat_state.skip_requested = True
+    await update.message.reply_text("⏭️ Skipping as soon as the current track finishes loading. The queue stays intact.")
 
 
 async def clear(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
