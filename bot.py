@@ -98,6 +98,19 @@ COOLDOWN_EXEMPT_COMMANDS = {
 }
 
 
+def _prune_cache(cache: dict, max_entries: int = 4096) -> None:
+    """Caps a growing cache dict by dropping its oldest half.
+
+    USER_COMMAND_TIMESTAMPS and ADMIN_STATUS_CACHE grow one entry per user or
+    (chat, user) pair and never shrink otherwise; on a Termux box that is slow
+    memory creep across weeks of group traffic.
+    """
+    if len(cache) <= max_entries:
+        return
+    for key in list(cache)[: len(cache) // 2]:
+        del cache[key]
+
+
 async def command_cooldown_guard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     user = update.effective_user
@@ -119,6 +132,7 @@ async def command_cooldown_guard(update: Update, context: ContextTypes.DEFAULT_T
         await message.reply_text(f"⏳ Give me {remaining:.1f}s, then try that command again.")
         raise ApplicationHandlerStop
     USER_COMMAND_TIMESTAMPS[user.id] = now
+    _prune_cache(USER_COMMAND_TIMESTAMPS)
 
 
 async def is_chat_admin_cached(chat, user_id: int) -> bool:
@@ -134,6 +148,7 @@ async def is_chat_admin_cached(chat, user_id: int) -> bool:
         LOGGER.debug("Could not check group admin status: %s", exc)
         return False
     ADMIN_STATUS_CACHE[key] = (now, result)
+    _prune_cache(ADMIN_STATUS_CACHE)
     return result
 
 
@@ -390,8 +405,65 @@ def update_economy(chat_id: int, user_id: int, **values: Any) -> None:
 
 
 def add_activity(chat_id: int, user_id: int, amount: int = 1) -> None:
-    coins, xp, daily, work, messages = economy_row(chat_id, user_id)
-    update_economy(chat_id, user_id, xp=xp + amount, messages=messages + 1)
+    # Relative increments only: a read-modify-write here loses concurrent
+    # message counts because every handler calls this at once in busy groups.
+    add_economy(chat_id, user_id, xp=amount, messages=1)
+
+
+def add_economy(chat_id: int, user_id: int, coins: int = 0, xp: int = 0, messages: int = 0) -> None:
+    """Atomic relative increments. Concurrent commands cannot lose each other's writes."""
+    with DATABASE_LOCK, sqlite3.connect(DATABASE_PATH) as database:
+        database.execute("INSERT OR IGNORE INTO economy (chat_id, user_id) VALUES (?, ?)", (chat_id, user_id))
+        database.execute(
+            "UPDATE economy SET coins = coins + ?, xp = xp + ?, messages = messages + ? WHERE chat_id = ? AND user_id = ?",
+            (coins, xp, messages, chat_id, user_id),
+        )
+
+
+def claim_cooldown(chat_id: int, user_id: int, column: str, cooldown_seconds: int, coins: int, xp: int) -> bool:
+    """Atomically claim a cooldown-gated reward. True when this call won the claim.
+
+    The guard lives in the UPDATE's WHERE clause, so two racing claims can never
+    both pass: the second sees the first's timestamp already applied.
+    """
+    now = time.time()
+    with DATABASE_LOCK, sqlite3.connect(DATABASE_PATH) as database:
+        database.execute("INSERT OR IGNORE INTO economy (chat_id, user_id) VALUES (?, ?)", (chat_id, user_id))
+        cursor = database.execute(
+            f"UPDATE economy SET coins = coins + ?, xp = xp + ?, {column} = ? "
+            f"WHERE chat_id = ? AND user_id = ? AND {column} <= ?",
+            (coins, xp, now, chat_id, user_id, now - cooldown_seconds),
+        )
+        return cursor.rowcount > 0
+
+
+def spend_coins(chat_id: int, user_id: int, amount: int) -> bool:
+    """Atomically debit when (and only when) the balance covers it."""
+    with DATABASE_LOCK, sqlite3.connect(DATABASE_PATH) as database:
+        database.execute("INSERT OR IGNORE INTO economy (chat_id, user_id) VALUES (?, ?)", (chat_id, user_id))
+        cursor = database.execute(
+            "UPDATE economy SET coins = coins - ? WHERE chat_id = ? AND user_id = ? AND coins >= ?",
+            (amount, chat_id, user_id, amount),
+        )
+        return cursor.rowcount > 0
+
+
+def transfer_coins(chat_id: int, sender_id: int, recipient_id: int, amount: int) -> bool:
+    """Debit and credit in ONE connection (one transaction). Insufficient funds = no partial move."""
+    with DATABASE_LOCK, sqlite3.connect(DATABASE_PATH) as database:
+        database.execute("INSERT OR IGNORE INTO economy (chat_id, user_id) VALUES (?, ?)", (chat_id, sender_id))
+        database.execute("INSERT OR IGNORE INTO economy (chat_id, user_id) VALUES (?, ?)", (chat_id, recipient_id))
+        cursor = database.execute(
+            "UPDATE economy SET coins = coins - ? WHERE chat_id = ? AND user_id = ? AND coins >= ?",
+            (amount, chat_id, sender_id, amount),
+        )
+        if cursor.rowcount == 0:
+            return False
+        database.execute(
+            "UPDATE economy SET coins = coins + ? WHERE chat_id = ? AND user_id = ?",
+            (amount, chat_id, recipient_id),
+        )
+    return True
 
 
 def level_for_xp(xp: int) -> int:
@@ -744,8 +816,7 @@ async def focus_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     async def finish_focus() -> None:
         try:
             await asyncio.sleep(minutes * 60)
-            coins, xp, last_daily, last_work, messages = economy_row(key[0], key[1])
-            update_economy(key[0], key[1], coins=coins + 20, xp=xp + 15)
+            add_economy(key[0], key[1], coins=20, xp=15)
             await context.bot.send_message(key[0], f"🎉 Focus session complete, {update.effective_user.mention_html()}! You earned 20 coins and 15 XP.", parse_mode="HTML")
         except asyncio.CancelledError:
             raise
@@ -2310,22 +2381,18 @@ async def balance_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 async def daily_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id, user_id = update.effective_chat.id, update.effective_user.id
-    coins, xp, last_daily, work, messages = economy_row(chat_id, user_id)
-    if time.time() - last_daily < 86400:
+    if not claim_cooldown(chat_id, user_id, "last_daily", 86400, 100, 10):
         await update.effective_message.reply_text("🕒 Daily coins already claimed. Come back tomorrow!")
         return
-    update_economy(chat_id, user_id, coins=coins + 100, last_daily=time.time(), xp=xp + 10)
     await update.effective_message.reply_text("🎁 You claimed 100 coins and 10 XP!")
 
 
 async def work_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id, user_id = update.effective_chat.id, update.effective_user.id
-    coins, xp, daily, last_work, messages = economy_row(chat_id, user_id)
-    if time.time() - last_work < 3600:
+    earned = random.randint(20, 80)
+    if not claim_cooldown(chat_id, user_id, "last_work", 3600, earned, 5):
         await update.effective_message.reply_text("🕒 You’re tired. Work again in about an hour.")
         return
-    earned = random.randint(20, 80)
-    update_economy(chat_id, user_id, coins=coins + earned, last_work=time.time(), xp=xp + 5)
     await update.effective_message.reply_text(f"💼 You earned {earned} coins and 5 XP!")
 
 
@@ -2346,13 +2413,9 @@ async def pay_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not target:
         await update.effective_message.reply_text("Reply to the recipient or use /pay @username <amount>.")
         return
-    coins, xp, daily, work, messages = economy_row(update.effective_chat.id, update.effective_user.id)
-    if coins < amount:
+    if not transfer_coins(update.effective_chat.id, update.effective_user.id, target.id, amount):
         await update.effective_message.reply_text("💸 You do not have enough coins.")
         return
-    target_coins, target_xp, td, tw, tm = economy_row(update.effective_chat.id, target.id)
-    update_economy(update.effective_chat.id, update.effective_user.id, coins=coins - amount)
-    update_economy(update.effective_chat.id, target.id, coins=target_coins + amount)
     recipient = target.mention_html() if hasattr(target, "mention_html") else escape(getattr(target, "first_name", getattr(target, "full_name", "user")))
     await update.effective_message.reply_text(f"💸 Sent {amount} coins to {recipient}.", parse_mode="HTML")
 
@@ -2398,12 +2461,10 @@ async def buy_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if item not in SHOP_ITEMS:
         await update.effective_message.reply_text("🛍️ Choose: vip, lucky, or sticker. Use /shop.")
         return
-    coins, xp, daily, work, messages = economy_row(update.effective_chat.id, update.effective_user.id)
     price = SHOP_ITEMS[item]
-    if coins < price:
-        await update.effective_message.reply_text(f"You need {price - coins} more coins.")
+    if not spend_coins(update.effective_chat.id, update.effective_user.id, price):
+        await update.effective_message.reply_text(f"You need {price} coins.")
         return
-    update_economy(update.effective_chat.id, update.effective_user.id, coins=coins - price)
     await update.effective_message.reply_text(f"🛍️ Purchased {item} for {price} coins!")
 
 
