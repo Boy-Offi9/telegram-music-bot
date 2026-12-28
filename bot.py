@@ -770,7 +770,11 @@ async def playback_worker(chat_id: int, application: Application) -> None:
                 pass
         except Exception as exc:
             LOGGER.warning("Playback failed for %s: %s", track.url, exc)
-            await application.bot.send_message(chat_id, f"💥 I couldn’t load that track. Try another one!\n<i>{exc}</i>", parse_mode="HTML")
+            await application.bot.send_message(
+                chat_id,
+                f"💥 I couldn’t load that track. Try another one!\n<i>{escape(str(exc))}</i>",
+                parse_mode="HTML",
+            )
         finally:
             if path is not None:
                 try:
@@ -781,8 +785,17 @@ async def playback_worker(chat_id: int, application: Application) -> None:
     chat_state.worker = None
 
 
+def restore_queue(chat_id: int) -> list[Track]:
+    """Reload a chat's saved queue from sqlite (used at startup and in tests)."""
+    queue = load_pending_queue(chat_id)
+    state_for(chat_id).queue = queue
+    return queue
+
+
 async def restore_pending_queues(application: Application) -> None:
     for chat_id in load_pending_chat_ids():
+        if not restore_queue(chat_id):
+            continue
         chat_state = state_for(chat_id)
         if chat_state.queue and (chat_state.worker is None or chat_state.worker.done()):
             chat_state.worker = asyncio.create_task(playback_worker(chat_id, application))
