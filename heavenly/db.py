@@ -5,7 +5,7 @@ import sqlite3
 import time
 from typing import Any
 
-from .config import DATABASE_LOCK, DATABASE_PATH
+from .config import DATABASE_LOCK, DATABASE_PATH, GROUP_CONTENT_CACHE, GROUP_FILTER_CACHE
 from .models import Track
 
 
