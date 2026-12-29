@@ -1,4 +1,4 @@
 python-telegram-bot==22.8
-yt-dlp==2026.11.23
+yt-dlp==2026.12.12
 python-dotenv==1.2.4
 chess==1.11.2
