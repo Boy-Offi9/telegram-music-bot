@@ -1,59 +1,70 @@
 """Regression tests for the queue-restore fix and HTML-escaped error notices.
 
-Run: python3 tests/test_restore_fix.py
+Pytest port of the original standalone script; still runnable via
+`python3 tests/test_restore_fix.py`.
 """
 import os
 import sys
 import tempfile
-import pathlib
+from pathlib import Path
 
-os.environ["BOT_TOKEN"] = "test:token"
-os.environ["DATABASE_PATH"] = tempfile.mktemp(suffix=".sqlite3")
+os.environ.setdefault("BOT_TOKEN", "test:token")
+if not os.environ.get("DATABASE_PATH"):
+    os.environ["DATABASE_PATH"] = tempfile.mktemp(suffix=".sqlite3")
 
-import importlib.util
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import bot
 
-def load(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-bot = load("bot", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bot.py"))
 bot.init_database()
-
-def check(name, condition):
-    print(("PASS " if condition else "FAIL ") + name)
-    if not condition:
-        sys.exit(1)
 
 CHAT = -100777
 
-# 1. save -> restore roundtrip through the new restore_queue helper
-track_a = bot.Track(title="Song One", url="https://youtu.be/aaa", duration=120, requester="7")
-track_b = bot.Track(title="Song Two", url="https://youtu.be/bbb", duration=130, requester="7")
-bot.save_queue(CHAT, [track_a, track_b])
-bot.state_for(CHAT).queue = []  # simulate a restart: in-memory queue lost
-restored = bot.restore_queue(CHAT)
-check("restore: both tracks come back in order",
-      [t.title for t in restored] == ["Song One", "Song Two"])
-check("restore: in-memory queue now populated", bot.state_for(CHAT).queue is restored and len(restored) == 2)
 
-# 2. restore on a chat with no saved rows returns empty and leaves state empty
-bot.save_queue(CHAT, [])
-bot.state_for(CHAT).queue = []
-check("restore: empty table -> empty queue", bot.restore_queue(CHAT) == [])
+def test_restore_queue_roundtrip_in_order():
+    track_a = bot.Track(title="Song One", url="https://youtu.be/aaa", duration=120, requester="7")
+    track_b = bot.Track(title="Song Two", url="https://youtu.be/bbb", duration=130, requester="7")
+    bot.save_queue(CHAT, [track_a, track_b])
+    bot.state_for(CHAT).queue = []  # simulate a restart: in-memory queue lost
+    restored = bot.restore_queue(CHAT)
+    assert [t.title for t in restored] == ["Song One", "Song Two"]
+    assert bot.state_for(CHAT).queue is restored and len(restored) == 2
 
-# 3. the failure notice escapes HTML in the exception text (source check: raw f-string is gone)
-source = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bot.py")).read()
-check("error notice: exception is escaped before HTML send", "escape(str(exc))" in source
-      and "f\"💥 I couldn’t load that track. Try another one!\\n<i>{exc}</i>\"" not in source)
 
-# 4. escape() actually neutralizes a hostile exception message
-hostile = "<img src=x> & <b>boom</b>"
-check("escape: hostile text neutralized", bot.escape(hostile) == "&lt;img src=x&gt; &amp; &lt;b&gt;boom&lt;/b&gt;")
+def test_restore_queue_empty_table_returns_empty():
+    bot.save_queue(CHAT, [])
+    bot.state_for(CHAT).queue = []
+    assert bot.restore_queue(CHAT) == []
 
-print("ALL PASS")
+
+def test_error_notice_escapes_exception_text():
+    source = (Path(__file__).resolve().parent.parent / "bot.py").read_text(encoding="utf-8")
+    assert "escape(str(exc))" in source
+    assert 'f"💥 I couldn’t load that track. Try another one!\\n<i>{exc}</i>"' not in source
+
+
+def test_escape_neutralizes_hostile_text():
+    hostile = "<img src=x> & <b>boom</b>"
+    assert bot.escape(hostile) == "&lt;img src=x&gt; &amp; &lt;b&gt;boom&lt;/b&gt;"
+
+
+def test_save_queue_persists_between_restart_cycles():
+    chat = -100778
+    track = bot.Track(title="Persisted", url="https://youtu.be/p", duration=60, requester="1")
+    bot.save_queue(chat, [track])
+    # A brand-new ChatState simulates a fresh process reading from disk.
+    bot.STATES.pop(chat, None)
+    assert bot.state_for(chat).queue[0].title == "Persisted"
+
+
+if __name__ == "__main__":
+    failures = 0
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            try:
+                fn()
+                print("PASS", name)
+            except AssertionError as exc:
+                failures += 1
+                print("FAIL", name, exc)
+    sys.exit(1 if failures else 0)
