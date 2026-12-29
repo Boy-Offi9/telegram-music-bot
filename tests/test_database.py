@@ -79,11 +79,22 @@ def test_warnings_roundtrip(bot, isolated_chat):
     assert warnings[56] == 1
 
 
-def test_group_content_roundtrip(bot, isolated_chat, monkeypatch):
-    import heavenly.db as db_module
-    # heavenly/db.py references these caches without importing them (latent
-    # upstream bug); provide them so the logic itself is testable.
-    monkeypatch.setattr(db_module, "GROUP_CONTENT_CACHE", {}, raising=False)
+def test_db_group_content_works_without_patches(bot, isolated_chat):
+    # Regression: heavenly/db.py referenced GROUP_CONTENT_CACHE / GROUP_FILTER_CACHE
+    # without importing them from heavenly.config, so db.group_content() and
+    # db.group_filters() raised NameError when called directly. The imports are
+    # fixed now; these call the db module bare, no monkeypatching.
+    import heavenly.db as db
+
+    chat = isolated_chat()
+    db.save_group_content(chat, rules="Be nice.", welcome_text="hi!")
+    content = db.group_content(chat)
+    assert content["rules"] == "Be nice."
+    assert content["welcome_text"] == "hi!"
+    assert db.group_filters(chat) == []
+
+
+def test_group_content_roundtrip(bot, isolated_chat):
     chat = isolated_chat()
     bot.save_group_content(chat, rules="Be nice.", welcome_text="hi!")
     content = bot.group_content(chat)
@@ -91,9 +102,7 @@ def test_group_content_roundtrip(bot, isolated_chat, monkeypatch):
     assert content.get("welcome_text") == "hi!"
 
 
-def test_filters_roundtrip(bot, isolated_chat, monkeypatch):
-    import heavenly.db as db_module
-    monkeypatch.setattr(db_module, "GROUP_FILTER_CACHE", {}, raising=False)
+def test_filters_roundtrip(bot, isolated_chat):
     chat = isolated_chat()
     bot.save_filter(chat, "spamword")
     bot.save_filter(chat, "scam")
