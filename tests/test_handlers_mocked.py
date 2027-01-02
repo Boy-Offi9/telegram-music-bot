@@ -250,7 +250,7 @@ def test_button_callback_category_sends_music_guide(bot):
     update.callback_query = query
     asyncio.run(bot.button_callback(update, make_context()))
     text = query.message.reply_text.call_args[0][0]
-    assert "/search" in text and "MUSIC" in text
+    assert "/search" in text and "Music" in text and "<b>" in text
 
 
 def test_button_callback_localmenu_is_delegated_not_handled(bot):

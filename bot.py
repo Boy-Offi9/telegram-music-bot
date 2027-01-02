@@ -2133,17 +2133,26 @@ async def top_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 async def leaderboard_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     with DATABASE_LOCK, sqlite3.connect(DATABASE_PATH) as database:
-        rows = database.execute("SELECT e.user_id, e.messages FROM economy e WHERE e.chat_id = ? AND COALESCE((SELECT u.ghost FROM local_users u WHERE u.chat_id=e.chat_id AND u.user_id=e.user_id), 0)=0 ORDER BY e.messages DESC LIMIT 10", (update.effective_chat.id,)).fetchall()
+        rows = database.execute("SELECT e.user_id, e.messages, COALESCE((SELECT u.nickname FROM local_users u WHERE u.chat_id=e.chat_id AND u.user_id=e.user_id), '') FROM economy e WHERE e.chat_id = ? AND COALESCE((SELECT u.ghost FROM local_users u WHERE u.chat_id=e.chat_id AND u.user_id=e.user_id), 0)=0 ORDER BY e.messages DESC LIMIT 10", (update.effective_chat.id,)).fetchall()
     lines = ["📈 <b>Activity leaderboard</b>"]
-    for index, (user_id, messages) in enumerate(rows, 1):
-        lines.append(f"{index}. <code>{user_id}</code> — {messages} messages")
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    for index, (user_id, messages, nickname) in enumerate(rows, 1):
+        if nickname:
+            name = nickname
+        else:
+            try:
+                name = (await context.bot.get_chat(user_id)).full_name
+            except Exception:
+                name = str(user_id)
+        medal = medals.get(index, f"{index}.")
+        lines.append(f"{medal} {escape(name)} — {messages} messages")
     await update.effective_message.reply_text("\n".join(lines) if rows else "No activity data yet.", parse_mode="HTML")
 
 
 async def level_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     coins, xp, daily, work, messages = economy_row(update.effective_chat.id, update.effective_user.id)
     level = level_for_xp(xp)
-    await update.effective_message.reply_text(f"✨ Level {level}\nXP: {xp}\nMessages counted: {messages}")
+    await update.effective_message.reply_text(f"✨ <b>Level {level}</b>\n🌟 XP: {xp}\n💬 Messages counted: {messages}", parse_mode="HTML")
 
 
 SHOP_ITEMS = {"vip": 500, "lucky": 250, "sticker": 100}
@@ -2177,17 +2186,53 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if action.startswith("category:"):
         category = action.split(":", 1)[1]
         guides = {
-            "music": "🎵 MUSIC\n/search <artist or title> — search tracks\n/play <keywords or number> — play or queue music\n/playlist <keywords> — queue a keyword mix\n/queue, /now, /skip, /clear, /shuffle, /remove\n/history, /favorites, /favorite, /unfavorite",
-            "discover": "✨ DISCOVER\n/mood <happy|chill|sad|focus|hype|sleep|romantic>\n/discover [artist, song, or style] — recommendations from your favorites or listening\n/randomsong — surprise music mix\n/toptracks, /wrapped — listening stats",
-            "games": "🎮 GAMES & EVENTS\n/chess start|join|stop or /chess <move>\n/trivia, /rps, /truth, /dare, /8ball, /dice, /flip\n/slot, /blackjack, /riddle, /wyr, /fact, /joke, /meme\n/event, /events, /giveaway, /lottery, /wheel, /typingrace, /mathrace, /guess",
-            "media": "🖼️ MEDIA & INFO\n/img <keywords>, /gif <keywords>, /lyrics <keywords>\nReply to an audio with /lyrics to search its title and artist.\n/wiki <topic>, /quote, /font <style> <text>, /fonts",
-            "profile": "👤 PROFILE & ECONOMY\n/profile, /setnickname, /nickname, /setemoji, /setcolor, /setbio\n/balance, /daily, /dailyreward, /work, /pay, /top, /leaderboard, /level\n/shop, /buy, /inventory, /badge, /achievements, /streak",
-            "utilities": "⏱️ FOCUS & UTILITIES\n/focus [minutes] — finish for coins and XP; /stopfocus cancels\n/timer <seconds>, /remind <time> <text>\n/poll Question? | Option 1 | Option 2\n/uptime, /server, /storage",
-            "admin": "🛡️ GROUP ADMIN\n/grouphelp, /rules, /admins, /staff, /invite, /groupinfo\n/warn, /warns, /unwarn, /mute, /unmute, /kick, /ban, /unban\n/pin, /unpin, /purge, /del, /lock, /unlock, /filter\n/setrules, /setwelcome, /settitle, /setphoto, /antispam, /welcome",
-            "security": "🔐 SECURITY & PRIVACY\n/antiraid, /captcha, /verify, /lockdown, /unlockdown, /raidmode\n/ghostmode, /hide, /anon, /confess, /secret, /selfdestruct\n/delete my data, /exportdata",
-            "files": "📁 FILES\nReply to a Telegram file and use /upload [name].\n/files, /getfile <name>, /rename <old> <new>, /sharefile @user <name>, /deletefile <name>",
+            "music": "🎵 <b>Music</b>\n\n"
+                     "<code>/search</code> artist or title — find tracks\n"
+                     "<code>/play</code> keywords or number — queue music\n"
+                     "<code>/playlist</code> keywords — queue a whole mix\n\n"
+                     "<b>Queue:</b> /queue · /now · /skip · /clear · /shuffle · /remove\n"
+                     "<b>Saved:</b> /favorites · /favorite · /unfavorite · /history",
+            "discover": "✨ <b>Discover</b>\n\n"
+                        "<code>/mood</code> happy|chill|sad|focus|hype|sleep|romantic\n"
+                        "<code>/discover</code> — picks from your favorites and listening\n"
+                        "<code>/randomsong</code> — surprise mix\n\n"
+                        "<b>Stats:</b> /toptracks · /wrapped",
+            "games": "🎮 <b>Games &amp; events</b>\n\n"
+                     "<b>Tabletop:</b> <code>/chess</code> start | join | stop, or a move like e4\n"
+                     "<b>Quick games:</b> /trivia · /rps · /truth · /dare · /8ball · /dice · /flip\n"
+                     "<b>Casino:</b> /slot · /blackjack · /riddle · /wyr · /guess\n"
+                     "<b>Chill:</b> /fact · /joke · /meme\n"
+                     "<b>Races:</b> /typingrace · /mathrace\n\n"
+                     "<b>Events:</b> /event · /events · /giveaway · /lottery · /wheel",
+            "media": "🖼️ <b>Media &amp; info</b>\n\n"
+                     "<code>/img</code> and <code>/gif</code> keywords — pictures\n"
+                     "<code>/lyrics</code> keywords — song lyrics (reply to an audio with /lyrics to search it)\n"
+                     "<code>/wiki</code> topic — quick summary\n\n"
+                     "<b>Fun:</b> /quote · /font style text · /fonts",
+            "profile": "👤 <b>Profile &amp; economy</b>\n\n"
+                       "<b>Your profile:</b> /profile · /setnickname · /setemoji · /setcolor · /setbio\n"
+                       "<b>Coins:</b> /balance · /daily · /dailyreward · /work · /pay\n"
+                       "<b>Ranks:</b> /top · /leaderboard · /level · /streak\n"
+                       "<b>Collect:</b> /shop · /buy · /inventory · /badge · /achievements",
+            "utilities": "⏱️ <b>Focus &amp; utilities</b>\n\n"
+                         "<code>/focus</code> minutes — earn coins and XP when it ends, /stopfocus cancels\n"
+                         "<code>/timer</code> seconds · <code>/remind</code> time text\n"
+                         "<code>/poll</code> Question? | Option 1 | Option 2\n\n"
+                         "<b>Status:</b> /uptime · /server · /storage",
+            "admin": "🛡️ <b>Group admin</b>\n\n"
+                     "<b>Info:</b> /grouphelp · /rules · /admins · /staff · /invite · /groupinfo\n"
+                     "<b>Moderate:</b> /warn · /warns · /unwarn · /mute · /unmute · /kick · /ban · /unban\n"
+                     "<b>Messages:</b> /pin · /unpin · /purge · /del · /lock · /unlock · /filter\n"
+                     "<b>Setup:</b> /setrules · /setwelcome · /settitle · /setphoto · /antispam · /welcome",
+            "security": "🔐 <b>Security &amp; privacy</b>\n\n"
+                        "<b>Raid protection:</b> /antiraid · /captcha · /verify · /lockdown · /unlockdown · /raidmode\n"
+                        "<b>Privacy:</b> /ghostmode · /hide · /anon · /confess · /secret · /selfdestruct\n\n"
+                        "Data control: <code>/delete my data</code> · <code>/exportdata</code>",
+            "files": "📁 <b>Files</b>\n\n"
+                     "Reply to a Telegram file with <code>/upload</code> [name] to store it.\n\n"
+                     "/files · /getfile name · /rename old new · /sharefile @user name · /deletefile name",
         }
-        await query.message.reply_text(guides.get(category, "Use /help to open the command categories."))
+        await query.message.reply_text(guides.get(category, "Use /help to open the command categories."), parse_mode="HTML")
         return
     if action.startswith("pick:"):
         try:
